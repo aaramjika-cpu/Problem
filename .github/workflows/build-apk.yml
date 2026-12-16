@@ -1,0 +1,190 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+env:
+  APP_NAME: "Paytm"
+  APP_ID: "com.eduslide.app"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Capacitor, Icon, Back Button & Splash
+        run: |
+          mkdir -p www
+          if [ -f index.html ]; then cp index.html www/index.html; fi
+          if [ ! -f www/index.html ]; then echo "www/index.html missing" && exit 1; fi
+
+          SPLASH_FILE=$(find . -maxdepth 2 -type f \( -iname "*splash*.png" -o -iname "*splash*.jpg" -o -iname "*splash*.jpeg" -o -iname "*splash*.webp" \) ! -path "./node_modules/*" ! -path "./android/*" ! -path "./.git/*" | head -n 1)
+
+          npm init -y
+          if [ -n "$SPLASH_FILE" ]; then
+            npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/app@6 @capacitor/splash-screen@6 @capacitor/status-bar@6
+          else
+            npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/app@6 @capacitor/status-bar@6
+          fi
+
+          npx cap init "$APP_NAME" "$APP_ID" --web-dir www
+          sudo apt-get update && sudo apt-get install -y imagemagick
+
+          SPLASH_BG="#000000"
+          if [ -n "$SPLASH_FILE" ]; then
+            echo "Found splash: $SPLASH_FILE"
+            convert "$SPLASH_FILE" -resize "1280x2400>" -quality 90 www/splash.jpg
+            node -e '
+              const fs = require("fs");
+              let h = fs.readFileSync("www/index.html", "utf8");
+              if (!h.includes("apk-splash")) {
+                h = h.replace("<head>", "<head><meta name=\"apk-splash\" content=\"splash.jpg\">");
+                fs.writeFileSync("www/index.html", h);
+              }
+            '
+            HEX=$(convert "$SPLASH_FILE" -resize 1x1! -format "%[hex:u.p{0,0}]" info: 2>/dev/null | tr -cd '0-9A-Fa-f' | cut -c1-6)
+            if [ ${#HEX} -eq 6 ]; then SPLASH_BG="#$HEX"; fi
+            node -e '
+              const fs = require("fs");
+              const cfg = JSON.parse(fs.readFileSync("capacitor.config.json", "utf8"));
+              cfg.plugins = cfg.plugins || {};
+              cfg.plugins.SplashScreen = {
+                launchShowDuration: 2800,
+                launchAutoHide: false,
+                backgroundColor: process.env.SPLASH_BG || "#000000",
+                androidScaleType: "CENTER_CROP",
+                showSpinner: false
+              };
+              fs.writeFileSync("capacitor.config.json", JSON.stringify(cfg, null, 2));
+            ' SPLASH_BG="$SPLASH_BG"
+          fi
+
+          npx cap add android
+
+          ICON_FILE=$(find . -maxdepth 2 -type f \( -iname "icon.png" -o -iname "icon.jpg" -o -iname "icon.jpeg" -o -iname "icon.webp" \) ! -path "./node_modules/*" ! -path "./android/*" ! -path "./.git/*" | head -n 1)
+          if [ -z "$ICON_FILE" ]; then
+            ICON_FILE=$(find . -maxdepth 2 -type f \( -iname "*.png" -o -iname "*.jpg" -o -iname "*.jpeg" \) ! -iname "*splash*" ! -path "./node_modules/*" ! -path "./android/*" ! -path "./.git/*" | head -n 1)
+          fi
+
+          if [ -n "$ICON_FILE" ]; then
+            echo "Using icon: $ICON_FILE"
+            rm -rf android/app/src/main/res/mipmap-anydpi-v26
+            convert "$ICON_FILE" -resize 512x512 -gravity center -background none -extent 512x512 app_icon.png
+            for d in mipmap-mdpi:48 mipmap-hdpi:72 mipmap-xhdpi:96 mipmap-xxhdpi:144 mipmap-xxxhdpi:192; do
+              dir="android/app/src/main/res/${d%%:*}"
+              sz="${d##*:}"
+              mkdir -p "$dir"
+              convert app_icon.png -resize "${sz}x${sz}" "$dir/ic_launcher.png"
+              convert app_icon.png -resize "${sz}x${sz}" "$dir/ic_launcher_round.png"
+            done
+          fi
+
+          rm -rf android/app/src/main/res/drawable-port-* android/app/src/main/res/drawable-land-* android/app/src/main/res/drawable/splash.png
+          mkdir -p android/app/src/main/res/drawable android/app/src/main/res/drawable-nodpi android/app/src/main/res/values android/app/src/main/res/values-v31
+          convert -size 1x1 xc:none PNG32:android/app/src/main/res/drawable-nodpi/no_icon.png
+
+          if [ -n "$SPLASH_FILE" ]; then
+            convert "$SPLASH_FILE" android/app/src/main/res/drawable-nodpi/splash.png
+            cp android/app/src/main/res/drawable-nodpi/splash.png android/app/src/main/res/drawable/splash.png
+            cat <<EOF > android/app/src/main/res/drawable/blank_bg.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <solid android:color="$SPLASH_BG"/>
+          </shape>
+          EOF
+            cat <<EOF > android/app/src/main/res/values/styles.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="Theme.AppCompat.Light.DarkActionBar">
+                  <item name="colorPrimary">@color/colorPrimary</item>
+                  <item name="colorPrimaryDark">@color/colorPrimaryDark</item>
+                  <item name="colorAccent">@color/colorAccent</item>
+              </style>
+              <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
+                  <item name="windowActionBar">false</item>
+                  <item name="windowNoTitle">true</item>
+                  <item name="android:background">@null</item>
+                  <item name="android:windowBackground">@drawable/blank_bg</item>
+              </style>
+              <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
+                  <item name="android:background">@drawable/blank_bg</item>
+                  <item name="windowSplashScreenBackground">$SPLASH_BG</item>
+                  <item name="windowSplashScreenAnimatedIcon">@drawable/no_icon</item>
+                  <item name="postSplashScreenTheme">@style/AppTheme.NoActionBar</item>
+              </style>
+          </resources>
+          EOF
+            cat <<EOF > android/app/src/main/res/values-v31/styles.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
+                  <item name="android:windowSplashScreenBackground">$SPLASH_BG</item>
+                  <item name="android:windowSplashScreenAnimatedIcon">@drawable/no_icon</item>
+                  <item name="postSplashScreenTheme">@style/AppTheme.NoActionBar</item>
+              </style>
+          </resources>
+          EOF
+          else
+            cat <<EOF > android/app/src/main/res/values/styles.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="Theme.AppCompat.Light.DarkActionBar">
+                  <item name="colorPrimary">@color/colorPrimary</item>
+                  <item name="colorPrimaryDark">@color/colorPrimaryDark</item>
+                  <item name="colorAccent">@color/colorAccent</item>
+              </style>
+              <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
+                  <item name="windowActionBar">false</item>
+                  <item name="windowNoTitle">true</item>
+                  <item name="android:background">@null</item>
+              </style>
+              <style name="AppTheme.NoActionBarLaunch" parent="Theme.AppCompat.DayNight.NoActionBar">
+                  <item name="windowActionBar">false</item>
+                  <item name="windowNoTitle">true</item>
+                  <item name="android:windowIsTranslucent">true</item>
+                  <item name="android:windowBackground">@android:color/transparent</item>
+                  <item name="android:windowDisablePreview">true</item>
+              </style>
+          </resources>
+          EOF
+            cat <<EOF > android/app/src/main/res/values-v31/styles.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme.NoActionBarLaunch" parent="Theme.AppCompat.DayNight.NoActionBar">
+                  <item name="windowActionBar">false</item>
+                  <item name="windowNoTitle">true</item>
+                  <item name="android:windowIsTranslucent">true</item>
+                  <item name="android:windowBackground">@android:color/transparent</item>
+                  <item name="android:windowDisablePreview">true</item>
+                  <item name="android:windowSplashScreenBackground">@android:color/transparent</item>
+                  <item name="android:windowSplashScreenAnimatedIcon">@drawable/no_icon</item>
+              </style>
+          </resources>
+          EOF
+          fi
+
+          npx cap sync android
+
+      - name: Build Debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
